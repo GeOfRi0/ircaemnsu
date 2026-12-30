@@ -338,6 +338,7 @@ impl SearchWorker {
         stop_flag: &AtomicBool,
         team_stop: &AtomicBool,
     ) -> i32 {
+        tt.prefetch(self.tt_key(board, 0, ply));
         let in_check = match self.check_draw_or_50move_mate(board, ply, stop_flag, team_stop) {
             Ok(c) => c,
             Err(early_score) => return early_score,
@@ -633,6 +634,9 @@ impl SearchWorker {
         stop_flag: &AtomicBool,
         team_stop: &AtomicBool,
     ) -> i32 {
+        // A check extension can change the clock key. The real probe below
+        // always uses the effective depth, independent of this hint.
+        tt.prefetch(self.tt_key(board, depth, ply));
         let excluded = self.excluded_move[ply];
         let is_singular_search = excluded != Move::NULL;
         if !is_singular_search {

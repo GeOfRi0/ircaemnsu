@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.11.2] - Pre-release
+
+- Prefetch transposition table buckets on x86-64 while checking for terminal positions. The search still probes the table at the effective depth after check extensions.
+- Build and test static Linux ARM64 binaries with the embedded network on every push.
+
 ## [0.11.1] - Pre-release
 
 - Check for stalemate and the fifty-move rule before pruning. Keep repetitions across null moves separate.

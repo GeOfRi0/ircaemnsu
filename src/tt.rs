@@ -174,6 +174,24 @@ impl TranspositionTable {
             .store(prev.wrapping_add(1) & TT_GEN_MASK, Ordering::Relaxed);
     }
 
+    /// Start fetching one 64-byte bucket while the search checks terminal states.
+    #[inline(always)]
+    pub fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let bucket = &self.buckets[hash as usize & self.mask];
+            // SAFETY: x86-64 includes SSE. The address belongs to a live
+            // bucket. The hint neither reads slot values nor modifies them.
+            #[allow(unsafe_code)]
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(bucket).cast());
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = hash;
+    }
+
     #[inline]
     pub fn probe_entry(
         &self,
@@ -359,6 +377,25 @@ mod tests {
         assert_eq!(std::mem::size_of::<TTSlot>(), 16);
         assert_eq!(std::mem::size_of::<TTBucket>(), 64);
         assert_eq!(std::mem::align_of::<TTBucket>(), 64);
+    }
+
+    #[test]
+    fn prefetch_preserves_entries_across_resize_and_collisions() {
+        let mut tt = TranspositionTable::new(1);
+        for mb in [1, 2, 1] {
+            tt.resize(mb);
+            for hash in [0, u64::MAX] {
+                tt.prefetch(hash);
+                assert!(!tt.probe_entry(hash, 0, -INF, INF, 0).hit);
+                tt.store(hash, 3, 42, TTFlag::Exact, Move::NULL, Some(20), 0);
+                tt.prefetch(hash ^ (tt.mask as u64 + 1));
+                tt.prefetch(hash);
+                let hit = tt.probe_entry(hash, 0, -INF, INF, 0);
+                assert!(hit.hit);
+                assert_eq!(hit.score, 42);
+                assert_eq!(hit.raw_eval, Some(20));
+            }
+        }
     }
 
     #[test]
