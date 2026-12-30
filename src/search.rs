@@ -1,5 +1,9 @@
+#[cfg(test)]
+mod regression;
+
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
@@ -44,10 +48,12 @@ struct SearchWorker {
     completed_depth: u8,
     iter_depth: u8,
     root_history_ply: usize,
+    null_boundary: usize,
     start_time: Instant,
     soft_limit_ms: Option<u128>,
     hard_limit_ms: Option<u128>,
     max_nodes: u64,
+    shared_nodes_left: Option<Arc<AtomicU64>>,
     pv_table: Box<[[Move; MAX_SEARCH_PLY]; MAX_SEARCH_PLY]>,
     pv_length: [usize; MAX_SEARCH_PLY],
     heuristics: MoveHeuristics,
@@ -68,10 +74,12 @@ impl SearchWorker {
             completed_depth: 0,
             iter_depth: 0,
             root_history_ply: 0,
+            null_boundary: 0,
             start_time: Instant::now(),
             soft_limit_ms: None,
             hard_limit_ms: None,
             max_nodes: u64::MAX,
+            shared_nodes_left: None,
             pv_table: vec![[Move::NULL; MAX_SEARCH_PLY]; MAX_SEARCH_PLY]
                 .into_boxed_slice()
                 .try_into()
@@ -83,7 +91,7 @@ impl SearchWorker {
             prev_move_stack: [None; MAX_SEARCH_PLY],
             excluded_move: [Move::NULL; MAX_SEARCH_PLY],
             double_extensions: [0; MAX_SEARCH_PLY],
-            root_move_nodes: vec![0; 4096],
+            root_move_nodes: vec![0; 4096 + 8 * 8 * 4],
         }
     }
 
@@ -98,6 +106,11 @@ impl SearchWorker {
 
     #[inline(always)]
     fn root_move_index(mv: Move) -> usize {
+        if mv.is_promotion() {
+            // Only one colour can promote at this root. Keep all four choices separate.
+            let files = (mv.from() as usize % 8) * 8 + mv.to() as usize % 8;
+            return 4096 + files * 4 + (mv.flags() as usize & 3);
+        }
         ((mv.from() as usize) << 6) | (mv.to() as usize)
     }
 
@@ -167,19 +180,22 @@ impl SearchWorker {
 
     #[inline(always)]
     fn check_limits(&mut self, stop_flag: &AtomicBool, team_stop: &AtomicBool) {
-        if self.thread_id == 0 && self.nodes >= self.max_nodes && self.completed_depth >= 1 {
+        if self.nodes >= self.max_nodes {
             self.stopped = true;
             return;
         }
-        if (self.nodes & TIME_CHECK_MASK) == 0 {
+        let mask = if self.hard_limit_ms.is_some_and(|ms| ms <= 100) {
+            63
+        } else {
+            TIME_CHECK_MASK
+        };
+        if (self.nodes & mask) == 0 {
             if stop_flag.load(Ordering::Relaxed) || team_stop.load(Ordering::Relaxed) {
                 self.stopped = true;
                 return;
             }
             if let Some(hard_ms) = self.hard_limit_ms {
-                if (self.thread_id > 0 || self.completed_depth >= 1)
-                    && self.start_time.elapsed().as_millis() >= hard_ms
-                {
+                if self.start_time.elapsed().as_millis() >= hard_ms {
                     self.stopped = true;
                 }
             }
@@ -193,7 +209,8 @@ impl SearchWorker {
         }
         let min_ply = board
             .history_ply
-            .saturating_sub(board.halfmove_clock as usize);
+            .saturating_sub(board.halfmove_clock as usize)
+            .max(self.null_boundary);
         let mut pre_root_matches = 0u8;
         let mut idx = board.history_ply as isize - 2;
         while idx >= min_ply as isize {
@@ -213,13 +230,42 @@ impl SearchWorker {
     }
 
     #[inline(always)]
-    fn bump_node_counter(&mut self, node_counters: &[AlignedAtomicU64]) {
+    fn try_count_node(&mut self, node_counters: &[AlignedAtomicU64]) -> bool {
+        // At depth zero qsearch counts the node, so negamax must skip it.
+        if let Some(left) = &self.shared_nodes_left {
+            if left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
+            {
+                self.stopped = true;
+                return false;
+            }
+        }
         self.nodes += 1;
         if (self.nodes & NODE_FLUSH_MASK) == 0 {
             node_counters[self.thread_id]
                 .0
                 .store(self.nodes, Ordering::Relaxed);
         }
+        true
+    }
+
+    // Reuse early-clock transpositions only with ample space for the
+    // remaining search. Check and singular extensions are mutually exclusive
+    // and stop at 2*iter_depth. Double extensions add at most SE_DOUBLE_MAX.
+    // Reserve the full qsearch tail, including quiet check evasions.
+    #[inline(always)]
+    fn tt_key(&self, board: &Board, depth: u8, ply: usize) -> u64 {
+        const COMMON_MAX: usize = 16;
+        let clock = board.halfmove_clock as usize;
+        let extension_window = (self.iter_depth as usize * 2).saturating_sub(ply);
+        let horizon = depth as usize + extension_window
+            + SE_DOUBLE_MAX as usize + QSEARCH_MAX_PLY;
+        if clock <= COMMON_MAX && COMMON_MAX + horizon < 99 {
+            return board.hash;
+        }
+        // Distinguish even clock zero from shared entries on a deep search.
+        board.hash ^ (clock as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
     #[inline(always)]
@@ -285,7 +331,7 @@ impl SearchWorker {
         board: &mut Board,
         tt: &TranspositionTable,
         node_counters: &[AlignedAtomicU64],
-        mut alpha: i32,
+        alpha: i32,
         beta: i32,
         ply: usize,
         q_ply: usize,
@@ -297,7 +343,32 @@ impl SearchWorker {
             Err(early_score) => return early_score,
         };
 
-        self.bump_node_counter(node_counters);
+        self.quiesce_checked(board, tt, node_counters, alpha, beta, ply, q_ply, in_check,
+                             stop_flag, team_stop)
+    }
+
+    // Called after the current position has passed draw, time and check tests.
+    #[allow(clippy::too_many_arguments)]
+    fn quiesce_checked(
+        &mut self,
+        board: &mut Board,
+        tt: &TranspositionTable,
+        node_counters: &[AlignedAtomicU64],
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        q_ply: usize,
+        in_check: bool,
+        stop_flag: &AtomicBool,
+        team_stop: &AtomicBool,
+    ) -> i32 {
+        if !self.try_count_node(node_counters) {
+            return 0;
+        }
+        if !in_check && !crate::movegen::has_move_out_of_check(board) {
+            return 0;
+        }
+        let key = self.tt_key(board, 0, ply);
 
         let (prev1, prev2) = if q_ply == 0 && ply >= 2 {
             (self.prev_move_stack[ply - 1], self.prev_move_stack[ply - 2])
@@ -306,12 +377,19 @@ impl SearchWorker {
         };
 
         if ply >= MAX_SEARCH_PLY - 1 || q_ply >= QSEARCH_MAX_PLY {
+            if in_check {
+                let mut evasions = MoveList::new();
+                generate_moves(board, &mut evasions);
+                if evasions.is_empty() {
+                    return -MATE_SCORE + ply as i32;
+                }
+            }
             let raw = evaluate(board);
             return self.heuristics.correct_eval(board, raw, prev1, prev2);
         }
 
         let is_pv = beta - alpha > 1;
-        let hit = tt.probe_entry(board.hash, 0, alpha, beta, ply);
+        let hit = tt.probe_entry(key, 0, alpha, beta, ply);
         if !is_pv {
             if let Some(score) = hit.cutoff_score {
                 return score;
@@ -322,13 +400,15 @@ impl SearchWorker {
         let orig_alpha = alpha;
         let mut best_score = -INF;
         let mut raw_eval: Option<i32> = None;
-        if !in_check {
+        // At halfmove 99, stand pat would skip the last move before a draw.
+        let must_move = in_check || board.halfmove_clock == 99;
+        if !must_move {
             let raw = hit.raw_eval.unwrap_or_else(|| evaluate(board));
             raw_eval = Some(raw);
             let stand_pat = self.heuristics.correct_eval(board, raw, prev1, prev2);
             let eval = Self::refine_eval_with_tt(stand_pat, hit.hit, hit.score, hit.flag);
             if eval >= beta {
-                tt.store(board.hash, 0, eval, TTFlag::Beta, Move::NULL, raw_eval, ply);
+                tt.store(key, 0, eval, TTFlag::Beta, Move::NULL, raw_eval, ply);
                 return beta;
             }
             if eval > alpha {
@@ -338,7 +418,7 @@ impl SearchWorker {
         }
 
         let mut list = MoveList::new();
-        if in_check {
+        if must_move {
             generate_moves(board, &mut list);
             if list.is_empty() {
                 return -MATE_SCORE + (ply as i32);
@@ -356,11 +436,11 @@ impl SearchWorker {
         for i in 0..count {
             let mv = MoveHeuristics::pick_next_move(slice, &mut scores, i);
 
-            if !in_check {
+            if !must_move {
                 if !mv.is_capture() && mv.promotion_piece_type() != PieceType::Queen {
                     continue;
                 }
-                
+
                 if !see_ge(board, mv, 0) {
                     continue;
                 }
@@ -390,7 +470,7 @@ impl SearchWorker {
                     alpha = score;
                     if alpha >= beta {
                         tt.store(
-                            board.hash,
+                            key,
                             0,
                             best_score,
                             TTFlag::Beta,
@@ -410,7 +490,7 @@ impl SearchWorker {
             } else {
                 TTFlag::Alpha
             };
-            tt.store(board.hash, 0, best_score, flag, best_move, raw_eval, ply);
+            tt.store(key, 0, best_score, flag, best_move, raw_eval, ply);
         }
 
         alpha
@@ -564,7 +644,6 @@ impl SearchWorker {
             Err(early_score) => return early_score,
         };
 
-        // Check extension
         if ply > 0
             && in_check
             && ply < (self.iter_depth as usize) * 2
@@ -574,7 +653,7 @@ impl SearchWorker {
         }
 
         if depth == 0 || ply >= MAX_SEARCH_PLY - 1 {
-            return self.quiesce(
+            return self.quiesce_checked(
                 board,
                 tt,
                 node_counters,
@@ -582,12 +661,19 @@ impl SearchWorker {
                 beta,
                 ply,
                 0,
+                in_check,
                 stop_flag,
                 team_stop,
             );
         }
 
-        self.bump_node_counter(node_counters);
+        if !self.try_count_node(node_counters) {
+            return 0;
+        }
+        if !in_check && !crate::movegen::has_move_out_of_check(board) {
+            return 0;
+        }
+        let key = self.tt_key(board, depth, ply);
 
         let is_pv = beta - alpha > 1;
         let orig_alpha = alpha;
@@ -596,7 +682,7 @@ impl SearchWorker {
         {
             (Move::NULL, false, 0, 0, TTFlag::None, None)
         } else {
-            let hit = tt.probe_entry(board.hash, depth, alpha, beta, ply);
+            let hit = tt.probe_entry(key, depth, alpha, beta, ply);
             if !is_pv && ply > 0 {
                 if let Some(score) = hit.cutoff_score {
                     return score;
@@ -605,12 +691,14 @@ impl SearchWorker {
             (hit.mv, hit.hit, hit.score, hit.depth, hit.flag, hit.raw_eval)
         };
 
-        // Internal Iterative Reductions (IIR)
-        if !is_singular_search && !in_check && tt_move == Move::NULL && depth >= IIR_MIN_DEPTH {
+        // Leave room for the compulsory move in qsearch at halfmove 99.
+        let near_draw = board.halfmove_clock.saturating_add(depth as u16) >= 99;
+        if !near_draw && !is_singular_search && !in_check
+            && tt_move == Move::NULL && depth >= IIR_MIN_DEPTH
+        {
             depth -= 1;
         }
 
-        
         let (raw_eval, static_eval, eval, improving): (Option<i32>, Option<i32>, Option<i32>, bool) =
             if in_check {
                 self.eval_stack[ply] = SCORE_NONE;
@@ -639,8 +727,7 @@ impl SearchWorker {
             self.double_extensions[ply + 1] = self.double_extensions[ply];
         }
 
-        
-        if !is_singular_search && !is_pv && !in_check && ply > 0 {
+        if !near_draw && !is_singular_search && !is_pv && !in_check && ply > 0 {
             let eval = eval.unwrap_or_else(|| unreachable!());
 
             // Reverse Futility Pruning
@@ -688,6 +775,8 @@ impl SearchWorker {
                 let reduced_depth = depth.saturating_sub(r);
                 self.prev_move_stack[ply] = None;
                 board.make_null_move();
+                let previous_boundary = self.null_boundary;
+                self.null_boundary = board.history_ply;
                 let null_score = -self.negamax(
                     board,
                     tt,
@@ -701,6 +790,7 @@ impl SearchWorker {
                     stop_flag,
                     team_stop,
                 );
+                self.null_boundary = previous_boundary;
                 board.unmake_null_move();
 
                 if self.stopped {
@@ -775,7 +865,7 @@ impl SearchWorker {
                             return 0;
                         }
                         if score >= pc_beta {
-                            tt.store(board.hash, depth - 3, score, TTFlag::Beta, mv, raw_eval, ply);
+                            tt.store(key, depth - 3, score, TTFlag::Beta, mv, raw_eval, ply);
                             return score;
                         }
                     }
@@ -837,7 +927,7 @@ impl SearchWorker {
             move_idx += 1;
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
 
-            let want_lmp_fp = can_prune
+            let want_lmp_fp = !near_draw && can_prune
                 && is_quiet
                 && moves_searched > 0
                 && best_score > -MATE_THRESHOLD
@@ -848,7 +938,7 @@ impl SearchWorker {
                     || (alpha.abs() < MATE_THRESHOLD
                         && fp_eval_ceiling.is_some_and(|ceil| ceil <= alpha)));
 
-            let want_see_prune = !want_lmp_fp
+            let want_see_prune = !near_draw && !want_lmp_fp
                 && can_see_prune
                 && moves_searched > 0
                 && best_score > -MATE_THRESHOLD
@@ -864,6 +954,7 @@ impl SearchWorker {
             if ply > 0
                 && !in_check
                 && !is_singular_search
+                && !near_draw
                 && depth >= SE_MIN_DEPTH
                 && mv == tt_move
                 && tt_hit
@@ -925,7 +1016,7 @@ impl SearchWorker {
             } else {
                 0
             };
-            let want_hist_prune = !is_pv
+            let want_hist_prune = !near_draw && !is_pv
                 && !in_check
                 && is_quiet
                 && depth <= HIST_PRUNE_MAX_DEPTH
@@ -1046,7 +1137,7 @@ impl SearchWorker {
             } else {
                 TTFlag::Alpha
             };
-            tt.store(board.hash, depth, best_score, flag, best_move, raw_eval, ply);
+            tt.store(key, depth, best_score, flag, best_move, raw_eval, ply);
             self.maybe_update_corr_history(
                 board,
                 in_check,
@@ -1276,7 +1367,7 @@ impl SearchWorker {
                 )
             };
 
-            if self.stopped && d > 1 {
+            if self.stopped {
                 break;
             }
 
@@ -1417,7 +1508,18 @@ impl Searcher {
             return Some((Move::NULL, if board.in_check() { -MATE_SCORE } else { 0 }));
         }
 
+        if board.halfmove_clock >= 100 {
+            let mv = root_moves.as_slice()[0];
+            if emit_uci {
+                println!("info depth 0 score cp 0 nodes 0 pv {}", mv.to_uci());
+                println!("bestmove {}", mv.to_uci());
+                let _ = io::stdout().flush();
+            }
+            return Some((mv, 0));
+        }
+
         if root_moves.len() == 1
+            && board.halfmove_clock < 99
             && limits.depth.is_none()
             && limits.movetime.is_none()
             && limits.nodes.is_none()
@@ -1457,7 +1559,10 @@ impl Searcher {
         }
 
         self.tt.new_search();
+        let shared_nodes_left = limits.nodes.filter(|_| n_threads > 1)
+            .map(|n| Arc::new(AtomicU64::new(n)));
         for w in &mut self.workers[..n_threads] {
+            w.shared_nodes_left = shared_nodes_left.clone();
             w.heuristics.age_history();
         }
 
@@ -1540,6 +1645,10 @@ impl Searcher {
             .sum();
 
         if emit_uci {
+            if limits.nodes.is_some() {
+                // The last completed iteration can predate exhaustion of the budget.
+                println!("info nodes {}", self.nodes);
+            }
             println!("bestmove {}", best_move.to_uci());
             let _ = io::stdout().flush();
         }
@@ -1678,7 +1787,7 @@ mod tests {
         bitboard::init();
         nnue::init();
 
-        // Stability reduction (-20%) only when depth >= 7 and stable_count >= 5
+        // The stability discount requires both thresholds.
         assert_eq!(
             compute_effective_soft_limit(2_000, Some(6_000), 7, 5, 0, 1.0),
             1_600
@@ -1692,7 +1801,7 @@ mod tests {
             2_000
         );
 
-        // Score drop >= 45 cp extends soft limit (1.8x), overrides stability, clamps to hard limit
+        // A score drop overrides stability but still respects the hard limit.
         assert_eq!(
             compute_effective_soft_limit(2_000, Some(6_000), 8, 5, 45, 1.0),
             3_600
@@ -1702,7 +1811,6 @@ mod tests {
             2_500
         );
 
-        // Single legal move returns immediately without searching
         let mut board = Board::from_fen("7k/8/5N2/8/8/8/8/4K2R b - - 0 1").expect("valid fen");
         let mut searcher = Searcher::new(4);
         let stop = AtomicBool::new(false);
@@ -1720,25 +1828,20 @@ mod tests {
 
     #[test]
     fn node_based_time_management_scaling() {
-        // Depth below minimum or zero total nodes returns neutral 1.0
         assert!((compute_node_tm_scale(4, 900, 1000) - 1.0).abs() < 1e-9);
         assert!((compute_node_tm_scale(6, 0, 0) - 1.0).abs() < 1e-9);
 
-        // High best_frac -> scale < 1.0 ((1.50 - 0.90) * 1.35 = 0.81)
         let high = compute_node_tm_scale(6, 900, 1000);
         assert!(high < 1.0 && (high - 0.81).abs() < 1e-9);
 
-        // Low best_frac -> scale > 1.0 ((1.50 - 0.20) * 1.35 = 1.755)
         let low = compute_node_tm_scale(6, 200, 1000);
         assert!(low > 1.0 && (low - 1.755).abs() < 1e-9);
 
-        // Bounds clamped within [0.55, 1.85]
         let min_clamped = compute_node_tm_scale(8, 2000, 1000);
         assert!((min_clamped - 0.55).abs() < 1e-9);
         let max_clamped = compute_node_tm_scale(8, 0, 1000);
         assert!((max_clamped - 1.85).abs() < 1e-9);
 
-        // Effective soft limit never exceeds hard_limit_ms
         assert_eq!(
             compute_effective_soft_limit(2_000, Some(2_500), 6, 1, 0, 1.85),
             2_500
@@ -1782,7 +1885,7 @@ mod tests {
         let mut searcher = Searcher::new(8);
         let stop = AtomicBool::new(false);
 
-        // K+B vs K+B on same color squares after capture => exact 0 draw
+        // The capture leaves only same-colour bishops.
         let mut draw_board =
             Board::from_fen("5b2/8/4k3/8/8/4K3/8/2B5 w - - 0 1").expect("valid fen");
         let limits = SearchLimits {
@@ -1792,7 +1895,7 @@ mod tests {
         let (_, draw_score) = searcher.search(&mut draw_board, &limits, &stop, false);
         assert_eq!(draw_score, 0);
 
-        // Quiet queen promotion tactical check at depth 1 (visible only via QSearch quiet queen promo)
+        // Qsearch must include the non-capturing promotion.
         let mut promo_board =
             Board::from_fen("6k1/4P2p/6p1/8/8/6P1/5P1P/6K1 w - - 0 1").expect("valid fen");
         let d1 = SearchLimits {
@@ -1803,8 +1906,8 @@ mod tests {
         assert_eq!(promo_mv.to_uci(), "e7e8q");
         assert!(promo_score > 1500, "expected > 1500 cp, got {}", promo_score);
 
-        // 50-move rule at halfmove_clock == 99: any non-pawn, non-capture move reaches clock 100 -> 0 draw
-       
+        // All legal moves here reach halfmove 100 without giving mate.
+
         let mut fifty_board =
             Board::from_fen("6k1/8/8/8/8/8/3Q4/6K1 w - - 99 70").expect("valid fen");
         let d2 = SearchLimits {

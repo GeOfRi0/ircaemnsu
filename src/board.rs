@@ -56,7 +56,7 @@ pub struct Board {
     pub hash: u64,
     pub pawn_key: u64,
     pub non_pawn_keys: [u64; 2],
-    pub history: [UndoState; MAX_GAME_PLY],
+    pub history: Vec<UndoState>,
     pub history_ply: usize,
     pub acc_stack: Vec<Accumulator>,
     pub acc_meta: Vec<AccMeta>,
@@ -93,7 +93,7 @@ impl Board {
             hash: 0,
             pawn_key: 0,
             non_pawn_keys: [0; 2],
-            history: [UndoState::default(); MAX_GAME_PLY],
+            history: Vec::with_capacity(MAX_GAME_PLY),
             history_ply: 0,
             acc_stack,
             acc_meta,
@@ -313,6 +313,14 @@ impl Board {
         s
     }
 
+    fn ep_key(&self) -> u64 {
+        if self.ep_square != NO_SQUARE && crate::movegen::legal_ep_sources(self) != 0 {
+            ZOBRIST.en_passant[(self.ep_square & 7) as usize]
+        } else {
+            0
+        }
+    }
+
     pub fn compute_hash(&self) -> u64 {
         let mut h = 0u64;
         for sq in 0..64 {
@@ -322,9 +330,7 @@ impl Board {
             }
         }
         h ^= ZOBRIST.castling[self.castling as usize];
-        if self.ep_square != NO_SQUARE {
-            h ^= ZOBRIST.en_passant[(self.ep_square & 7) as usize];
-        }
+        h ^= self.ep_key();
         if self.side_to_move == Color::Black {
             h ^= ZOBRIST.side_to_move;
         }
@@ -453,7 +459,7 @@ impl Board {
 
     #[inline(always)]
     fn push_undo_state(&mut self, captured_piece: u8) {
-        self.history[self.history_ply] = UndoState {
+        self.history.push(UndoState {
             captured_piece,
             castling: self.castling,
             ep_square: self.ep_square,
@@ -461,14 +467,14 @@ impl Board {
             hash: self.hash,
             pawn_key: self.pawn_key,
             non_pawn_keys: self.non_pawn_keys,
-        };
+        });
         self.history_ply += 1;
     }
 
     #[inline(always)]
     fn pop_undo_state(&mut self) -> UndoState {
         self.history_ply -= 1;
-        let undo = self.history[self.history_ply];
+        let undo = self.history.pop().expect("unmake without a preceding move");
         self.side_to_move = self.side_to_move.flip();
         if self.side_to_move == Color::Black {
             self.fullmove_number -= 1;
@@ -548,7 +554,6 @@ impl Board {
         let captured_piece = self.mailbox[to];
 
         debug_assert!(moving_piece != NO_PIECE);
-        debug_assert!(self.history_ply < MAX_GAME_PLY);
 
         self.push_undo_state(captured_piece);
 
@@ -563,7 +568,7 @@ impl Board {
         );
 
         if self.ep_square != NO_SQUARE {
-            self.hash ^= ZOBRIST.en_passant[(self.ep_square & 7) as usize];
+            self.hash ^= self.ep_key();
             self.ep_square = NO_SQUARE;
         }
 
@@ -586,7 +591,6 @@ impl Board {
         if flags == MOVE_DOUBLE_PAWN_PUSH {
             let ep_sq = if us == Color::White { from + 8 } else { from - 8 } as u8;
             self.ep_square = ep_sq;
-            self.hash ^= ZOBRIST.en_passant[(ep_sq & 7) as usize];
         } else if flags == MOVE_KING_CASTLE || flags == MOVE_QUEEN_CASTLE {
             let (rook_from, rook_to, rook_piece) =
                 castling_rook_info(us, flags == MOVE_KING_CASTLE);
@@ -613,6 +617,10 @@ impl Board {
 
         self.side_to_move = us.flip();
         self.hash ^= ZOBRIST.side_to_move;
+        // EP legality belongs to the new side. Keep the original FEN target.
+        if flags == MOVE_DOUBLE_PAWN_PUSH {
+            self.hash ^= self.ep_key();
+        }
     }
 
     #[inline]
@@ -700,16 +708,16 @@ impl Board {
 
     #[inline]
     pub fn make_null_move(&mut self) {
-        debug_assert!(self.history_ply < MAX_GAME_PLY);
 
         self.push_undo_state(NO_PIECE);
 
         if self.ep_square != NO_SQUARE {
-            self.hash ^= ZOBRIST.en_passant[(self.ep_square & 7) as usize];
+            self.hash ^= self.ep_key();
             self.ep_square = NO_SQUARE;
         }
 
-        self.halfmove_clock = 0;
+        // A null move preserves the halfmove clock. Repetition checks
+        // stop at the null move.
         if self.side_to_move == Color::Black {
             self.fullmove_number += 1;
         }

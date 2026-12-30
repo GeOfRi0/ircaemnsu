@@ -370,38 +370,70 @@ fn gen_pawns<const MODE: u8, const IS_WHITE: bool>(
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn gen_ep_moves(
-    board: &Board,
-    list: &mut MoveList,
-    us: Color,
-    them: Color,
-    king_sq: usize,
-    our_pawns: Bitboard,
-    all_occ: Bitboard,
-    enemy_pawns: Bitboard,
-    enemy_knights: Bitboard,
-    enemy_rq: Bitboard,
-    enemy_bq: Bitboard,
-) {
-    if board.ep_square == NO_SQUARE {
-        return;
+/// All pawns that may legally take en passant, shared by move generation and hashing.
+#[inline]
+pub(crate) fn legal_ep_sources(board: &Board) -> Bitboard {
+    let us = board.side_to_move;
+    let them = us.flip();
+    let ep = board.ep_square as usize;
+    if ep / 8 != (if us == Color::White { 5 } else { 2 }) || board.mailbox[ep] != NO_PIECE {
+        return 0;
     }
-    let ep_sq = board.ep_square as usize;
-    let cap_sq = if us == Color::White { ep_sq - 8 } else { ep_sq + 8 };
-    let mut attackers = pawn_attacks(them, ep_sq) & our_pawns;
-    while attackers != 0 {
-        let from = pop_lsb(&mut attackers);
-        let occ_after = (all_occ ^ (1u64 << from) ^ (1u64 << cap_sq)) | (1u64 << ep_sq);
-        let safe = (rook_attacks(king_sq, occ_after) & enemy_rq) == 0
-            && (bishop_attacks(king_sq, occ_after) & enemy_bq) == 0
-            && (knight_attacks(king_sq) & enemy_knights) == 0
-            && (pawn_attacks(us, king_sq) & (enemy_pawns ^ (1u64 << cap_sq))) == 0;
-        if safe {
-            list.push(Move::new(from as u8, ep_sq as u8, MOVE_EP_CAPTURE));
+    let mut candidates = pawn_attacks(them, ep) & board.piece_bb(us, PieceType::Pawn);
+    let cap = ep ^ 8;
+    if candidates == 0 || board.mailbox[cap] != Piece::new(them, PieceType::Pawn) as u8 {
+        return 0;
+    }
+    let king = board.king_square(us);
+    let pawns = board.piece_bb(them, PieceType::Pawn) & !(1 << cap);
+    if (pawn_attacks(us, king) & pawns) != 0
+        || (knight_attacks(king) & board.piece_bb(them, PieceType::Knight)) != 0
+        || (king_attacks(king) & board.piece_bb(them, PieceType::King)) != 0
+    {
+        return 0;
+    }
+    let queens = board.piece_bb(them, PieceType::Queen);
+    let rq = queens | board.piece_bb(them, PieceType::Rook);
+    let bq = queens | board.piece_bb(them, PieceType::Bishop);
+    let mut legal = 0;
+    while candidates != 0 {
+        let from = pop_lsb(&mut candidates);
+        let after = (board.all_occupied & !(1 << from) & !(1 << cap)) | (1 << ep);
+        if rook_attacks(king, after) & rq == 0 && bishop_attacks(king, after) & bq == 0 {
+            legal |= 1 << from;
         }
     }
+    legal
+}
+
+/// Called only out of check. A safe single push proves the position is live.
+#[inline]
+pub(crate) fn has_move_out_of_check(board: &Board) -> bool {
+    let us = board.side_to_move;
+    let king = board.king_square(us);
+    let pawns = board.piece_bb(us, PieceType::Pawn);
+    let pushes = if us == Color::White {
+        pawns & (!board.all_occupied >> 8)
+    } else {
+        pawns & (!board.all_occupied << 8)
+    };
+    if pushes & !crate::bitboard::PUSH_PIN_RAYS[king] != 0 {
+        return true;
+    }
+    let ours = board.occupancies[us.index()];
+    let occupied = board.all_occupied & !(1 << king);
+    let mut targets = king_attacks(king) & !ours;
+    while targets != 0 {
+        if !board.is_square_attacked_with_occ(pop_lsb(&mut targets), us.flip(), occupied) {
+            return true;
+        }
+    }
+    if ours == 1 << king {
+        return false;
+    }
+    let mut list = MoveList::new();
+    generate_moves(board, &mut list);
+    !list.is_empty()
 }
 
 fn generate_moves_inner<const MODE: u8>(board: &Board, list: &mut MoveList) {
@@ -476,20 +508,11 @@ fn generate_moves_inner<const MODE: u8>(board: &Board, list: &mut MoveList) {
         gen_pawns::<MODE, false>(list, our_pawns, pinned, king_sq, empty, them_occ, check_mask);
     }
 
-    if MODE != GEN_QUIET {
-        gen_ep_moves(
-            board,
-            list,
-            us,
-            them,
-            king_sq,
-            our_pawns,
-            all_occ,
-            enemy_pawns,
-            enemy_knights,
-            enemy_rq,
-            enemy_bq,
-        );
+    if MODE != GEN_QUIET && board.ep_square != NO_SQUARE {
+        let mut sources = legal_ep_sources(board);
+        while sources != 0 {
+            list.push(Move::new(pop_lsb(&mut sources) as u8, board.ep_square, MOVE_EP_CAPTURE));
+        }
     }
 }
 
@@ -567,29 +590,7 @@ pub fn is_legal_move(board: &Board, mv: Move) -> bool {
     }
 
     if flags == MOVE_EP_CAPTURE {
-        if pt != PieceType::Pawn
-            || dest != NO_PIECE
-            || board.ep_square == NO_SQUARE
-            || to != board.ep_square as usize
-            || (pawn_attacks(us, from) & to_bb) == 0
-        {
-            return false;
-        }
-        let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
-        if board.mailbox[cap_sq] != Piece::new(them, PieceType::Pawn) as u8 {
-            return false;
-        }
-        let occ_after = (all_occ ^ (1u64 << from) ^ (1u64 << cap_sq)) | to_bb;
-        let enemy_pawns = board.piece_bb(them, PieceType::Pawn) ^ (1u64 << cap_sq);
-        let enemy_knights = board.piece_bb(them, PieceType::Knight);
-        let enemy_rq =
-            board.piece_bb(them, PieceType::Rook) | board.piece_bb(them, PieceType::Queen);
-        let enemy_bq =
-            board.piece_bb(them, PieceType::Bishop) | board.piece_bb(them, PieceType::Queen);
-        return (rook_attacks(king_sq, occ_after) & enemy_rq) == 0
-            && (bishop_attacks(king_sq, occ_after) & enemy_bq) == 0
-            && (knight_attacks(king_sq) & enemy_knights) == 0
-            && (pawn_attacks(us, king_sq) & enemy_pawns) == 0;
+        return to == board.ep_square as usize && legal_ep_sources(board) & (1 << from) != 0;
     }
 
     let is_cap_dest = dest != NO_PIECE;

@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to **ircaemnsu** are documented in this file.
+## [0.11.1] - Pre-release
+
+- Check for stalemate and the fifty-move rule before pruning. Keep repetitions across null moves separate.
+- Account for legal en passant captures in position keys and pinned recaptures in static exchange evaluation.
+- Track promotion choices separately at the root and enforce a shared node limit across search threads.
+- Use SSE2 for the NNUE output layer on x86-64 builds without AVX2. The embedded network is unchanged.
+- Build and test both Windows executables on every push. Verify the embedded network and compare bench results across builds.
 
 ## [0.11.0] - 2026-12-20
 ### Added

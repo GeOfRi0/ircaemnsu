@@ -180,6 +180,8 @@ pub struct Network {
     pub out_biases: [i16; NUM_OUTPUT_BUCKETS],
     #[cfg_attr(not(test), allow(dead_code))]
     pub trained: bool,
+    // Multiplying a clamped activation by a weight must fit in signed i16.
+    packed_output: bool,
 }
 
 impl Network {
@@ -233,6 +235,8 @@ impl Network {
             out_weights_nstm,
             out_biases,
             trained: true,
+            packed_output: out_weights_stm.iter().chain(&out_weights_nstm)
+                .all(|row| row.0.iter().all(|&w| w.unsigned_abs() <= 128)),
         })
     }
 
@@ -249,6 +253,7 @@ impl Network {
             out_weights_nstm: [AccVec::zeroed(); NUM_OUTPUT_BUCKETS],
             out_biases: [0; NUM_OUTPUT_BUCKETS],
             trained: false,
+            packed_output: false,
         }
     }
 
@@ -306,6 +311,7 @@ impl Network {
             out_weights_nstm,
             out_biases,
             trained: false,
+            packed_output: false,
         }
     }
 
@@ -948,13 +954,48 @@ unsafe fn screlu_dot_pair_avx2(
     _mm_cvtsi128_si64(final64)
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[inline]
-fn screlu_dot_pair(stm: &AccVec, nstm: &AccVec, w_stm: &AccVec, w_nstm: &AccVec) -> i64 {
-    screlu_dot(stm, w_stm) + screlu_dot(nstm, w_nstm)
+#[allow(unsafe_code)]
+fn screlu_dot_pair(stm: &AccVec, nstm: &AccVec, ws: &AccVec, wn: &AccVec) -> i64 {
+    use std::arch::x86_64::*;
+    // SSE2 is part of the x86-64 baseline. Keep the two perspectives separate
+    // until the i64 reduction: each i32 lane receives HIDDEN_SIZE/4 terms.
+    const {
+        assert!(HIDDEN_SIZE.is_multiple_of(8));
+        assert!(QA * 128 <= i16::MAX as i32);
+        assert!((HIDDEN_SIZE as i64 / 4) * 128 * (QA as i64).pow(2) <= i32::MAX as i64);
+    }
+    // SAFETY: AccVec is 64-byte aligned. Each load is 8 i16s at a multiple of
+    // 16 bytes. The network loader checks the weight bound before this call.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA as i16);
+        let mut a = zero;
+        let mut b = zero;
+        for i in (0..HIDDEN_SIZE).step_by(8) {
+            let s = _mm_load_si128(stm.0.as_ptr().add(i).cast());
+            let t = _mm_load_si128(nstm.0.as_ptr().add(i).cast());
+            let u = _mm_load_si128(ws.0.as_ptr().add(i).cast());
+            let v = _mm_load_si128(wn.0.as_ptr().add(i).cast());
+            let x = _mm_min_epi16(_mm_max_epi16(s, zero), qa);
+            let y = _mm_min_epi16(_mm_max_epi16(t, zero), qa);
+            a = _mm_add_epi32(a, _mm_madd_epi16(_mm_mullo_epi16(x, u), x));
+            b = _mm_add_epi32(b, _mm_madd_epi16(_mm_mullo_epi16(y, v), y));
+        }
+        let mut lanes = [0i32; 8];
+        _mm_storeu_si128(lanes.as_mut_ptr().cast(), a);
+        _mm_storeu_si128(lanes.as_mut_ptr().add(4).cast(), b);
+        lanes.into_iter().map(i64::from).sum()
+    }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn screlu_dot_pair(stm: &AccVec, nstm: &AccVec, ws: &AccVec, wn: &AccVec) -> i64 {
+    screlu_dot(stm, ws) + screlu_dot(nstm, wn)
+}
+
 #[inline]
 fn screlu_dot(acc: &AccVec, weights: &AccVec) -> i64 {
     let mut sum: i64 = 0;
@@ -988,12 +1029,13 @@ pub fn evaluate_accumulator(acc: &Accumulator, side_to_move: Color, bucket: usiz
         Color::White => (&acc.white, &acc.black),
         Color::Black => (&acc.black, &acc.white),
     };
-    let sum = screlu_dot_pair(
-        stm,
-        nstm,
-        &net.out_weights_stm[bucket],
-        &net.out_weights_nstm[bucket],
-    );
+    let ws = &net.out_weights_stm[bucket];
+    let wn = &net.out_weights_nstm[bucket];
+    let sum = if net.packed_output {
+        screlu_dot_pair(stm, nstm, ws, wn)
+    } else {
+        screlu_dot(stm, ws) + screlu_dot(nstm, wn)
+    };
     let cp = ((sum / QA as i64 + net.out_biases[bucket] as i64) * SCALE as i64)
         / (QA as i64 * QB as i64);
     (cp as i32).clamp(-MAX_NNUE_EVAL, MAX_NNUE_EVAL)
@@ -1014,6 +1056,22 @@ mod tests {
     use crate::bitboard;
     use crate::movegen::generate_moves;
     use crate::types::MoveList;
+
+    #[test]
+    fn packed_output_extremes_match_full_width() {
+        for a in [i16::MIN, -1, 0, 1, 254, 255, i16::MAX] {
+            let acc = AccVec([a; HIDDEN_SIZE]);
+            for w in [-128, -127, 0, 127, 128] {
+                let weights = AccVec([w; HIDDEN_SIZE]);
+                assert_eq!(screlu_dot_pair(&acc, &acc, &weights, &weights),
+                           2 * dot_ref_i64(&acc, &weights));
+            }
+        }
+        let mut bytes = EMBEDDED_WEIGHTS.to_vec();
+        let offset = (NUM_FEATURES + 1) * HIDDEN_SIZE * 2;
+        bytes[offset..offset + 2].copy_from_slice(&i16::MIN.to_le_bytes());
+        assert!(!Network::parse(&bytes).unwrap().packed_output);
+    }
 
     fn trained() -> bool {
         network().trained

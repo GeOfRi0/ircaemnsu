@@ -114,7 +114,22 @@ pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
             break;
         }
 
-        let (pt, attacker_bb) = least_valuable_attacker(board, my_attackers, stm);
+        // Test the exchanging side's king on the evolving board. The piece
+        // occupying 'to' blocks rays but is no longer an original attacker.
+        let mut candidates = my_attackers;
+        let (pt, attacker_bb) = loop {
+            let (pt, src) = least_valuable_attacker(board, candidates, stm);
+            let after = occ ^ src;
+            let king = if pt == PieceType::King { to } else { board.king_square(stm) };
+            let enemy = after & board.occupancies[stm.flip().index()];
+            if all_attackers_to_sq(board, king, after | (1 << to), bq, rq) & enemy == 0 {
+                break (pt, src);
+            }
+            candidates &= !src;
+            if candidates == 0 {
+                return stm != board.side_to_move;
+            }
+        };
         occ ^= attacker_bb;
 
         if pt == PieceType::Pawn || pt == PieceType::Bishop || pt == PieceType::Queen {
@@ -129,10 +144,6 @@ pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
         balance = -balance - 1 - SEE_VALUE[pt.index()];
 
         if balance >= 0 {
-            // King cannot stand on `to` if the opponent still attacks `to`
-            if pt == PieceType::King && (attackers & board.occupancies[stm.index()]) != 0 {
-                stm = stm.flip();
-            }
             break;
         }
     }
@@ -166,12 +177,12 @@ mod tests {
         assert!(see_ge(&b1, mv1, 0));
         assert!(see_ge(&b1, mv1, 200));
         assert!(!see_ge(&b1, mv1, 201));
-        
+
         let b2 = Board::from_fen("4k3/3p4/4n3/8/3N4/8/8/4K3 w - - 0 1").expect("valid");
         let mv2 = find_move(&b2, "d4e6");
         assert!(see_ge(&b2, mv2, 0));
         assert!(!see_ge(&b2, mv2, 1));
-        
+
         let b3 = Board::from_fen("4k3/3p4/4p3/8/4Q3/8/8/4K3 w - - 0 1").expect("valid");
         let mv3 = find_move(&b3, "e4e6");
         assert!(!see_ge(&b3, mv3, 0));
@@ -205,7 +216,7 @@ mod tests {
     #[test]
     fn see_en_passant() {
         bitboard::init();
-        // White pawn d5 captures Black pawn e5 via d5e6, Black pawn f7 defends e6 => net 0
+        // After dxe6 e.p., the f7 pawn can recapture.
         let b_ep = Board::from_fen("4k3/5p2/8/3Pp3/8/8/8/4K3 w - e6 0 1").expect("valid");
         let mv_ep = find_move(&b_ep, "d5e6");
         assert!(see_ge(&b_ep, mv_ep, 0));

@@ -402,7 +402,6 @@ mod tests {
         assert_eq!(tt.probe_entry(k_neg, 5, -INF, INF, 0).raw_eval, Some(-1540));
         assert_eq!(tt.probe_entry(k_none, 5, -INF, INF, 0).raw_eval, None);
 
-        // Overwriting same key with raw_eval = None preserves previous valid raw_eval.
         tt.store(k_pos, 6, 260, TTFlag::Beta, Move::NULL, None, 0);
         let updated = tt.probe_entry(k_pos, 0, -INF, INF, 0);
         assert_eq!(updated.raw_eval, Some(312));
@@ -412,7 +411,7 @@ mod tests {
     #[test]
     fn tt_four_way_coexistence_and_eviction_by_depth_and_age() {
         let tt = TranspositionTable::new(1);
-        // Bucket mask for 1 MiB (16384 buckets) is 0x3FFF; stride by 1 << 20 hits the same bucket.
+        // These keys share the low bits used as the bucket index.
         let base: u64 = 42;
         let k0 = base;
         let k1 = base | (1 << 20);
@@ -436,7 +435,6 @@ mod tests {
         assert!(tt.probe_entry(k2, 8, -INF, INF, 0).hit);
         assert!(tt.probe_entry(k3, 12, -INF, INF, 0).hit);
 
-        // Fifth key into same bucket evicts lowest replace_score (k1 at depth 6).
         tt.store(k4, 4, 40, TTFlag::Beta, Move::NULL, None, 0);
         assert!(!tt.probe_entry(k1, 0, -INF, INF, 0).hit);
         assert!(tt.probe_entry(k0, 10, -INF, INF, 0).hit);
@@ -444,7 +442,7 @@ mod tests {
         assert!(tt.probe_entry(k3, 12, -INF, INF, 0).hit);
         assert!(tt.probe_entry(k4, 4, -INF, INF, 0).hit);
 
-        // Advance generation twice: old k4 has replace_score = 4 - 8*2 = -12, oldest shallowest.
+        // After two generations k4 has the lowest replacement score.
         tt.new_search();
         tt.new_search();
         tt.store(k5, 2, 20, TTFlag::Beta, Move::NULL, None, 0);
@@ -462,7 +460,6 @@ mod tests {
         tt.store(key, 10, 150, TTFlag::Beta, mv, Some(80), 0);
         assert!(tt.hashfull() > 0);
 
-        // Shallower non-Exact write in same gen within margin (< old_depth - 4) is ignored.
         tt.store(key, 5, 99, TTFlag::Alpha, Move::NULL, Some(50), 0);
         let hit1 = tt.probe_entry(key, 0, -INF, INF, 0);
         assert_eq!(hit1.depth, 10);
@@ -470,7 +467,6 @@ mod tests {
         assert_eq!(hit1.flag, TTFlag::Beta);
         assert_eq!(hit1.mv, mv);
 
-        // Within depth + 4 >= old_depth (6 + 4 >= 10) overwrites value while keeping previous move.
         tt.store(key, 6, 200, TTFlag::Beta, Move::NULL, Some(90), 0);
         let hit2 = tt.probe_entry(key, 0, -INF, INF, 0);
         assert_eq!(hit2.depth, 6);

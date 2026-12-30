@@ -176,6 +176,22 @@ const fn build_rays() -> [[Bitboard; 64]; 8] {
 
 static RAYS: [[Bitboard; 64]; 8] = build_rays();
 
+// A pawn moving straight up/down cannot expose a slider on its own file.
+// Only rank and diagonal rays from our king need the full legality check.
+pub(crate) static PUSH_PIN_RAYS: [Bitboard; 64] = {
+    let mut result = [0; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        let mut dir = 2;
+        while dir < 8 {
+            result[sq] |= RAYS[dir][sq];
+            dir += 1;
+        }
+        sq += 1;
+    }
+    result
+};
+
 #[inline(always)]
 const fn pos_ray(dir: usize, sq: usize, occ: Bitboard) -> Bitboard {
     let mut ray = RAYS[dir][sq];

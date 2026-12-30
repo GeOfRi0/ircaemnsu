@@ -86,7 +86,6 @@ fn play_one_game(
     searcher.clear();
     records.clear();
 
-    
     let mut board = loop {
         let mut b = Board::startpos();
         let mut ok = true;
@@ -111,7 +110,6 @@ fn play_one_game(
         }
     };
 
-    
     let mut game_ply = RANDOM_OPENING_PLIES;
     let mut white_win_streak = 0u8;
     let mut black_win_streak = 0u8;
@@ -225,7 +223,7 @@ pub fn run_datagen(config: DatagenConfig) -> io::Result<u64> {
             .name(format!("datagen-{}", tid))
             .stack_size(8 * 1024 * 1024)
             .spawn(move || -> io::Result<()> {
-                
+
                 let mut searcher = Searcher::new(16);
                 let mut rng = Prng::new(
                     base_seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
