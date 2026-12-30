@@ -5,32 +5,29 @@
 <h1 align="center">ircaemnsu</h1>
 
 <p align="center">
-<a href="https://github.com/GeOfRi0/ircaemnsu/releases/tag/v0.11.1"><img src="assets/release.svg" alt="Pre-release v0.11.1"></a>
+<a href="https://github.com/GeOfRi0/ircaemnsu/releases/latest"><img src="assets/release.svg" alt="Release v0.11.0"></a>
 <a href="https://github.com/GeOfRi0/ircaemnsu/actions"><img src="assets/build.svg" alt="Build Status"></a>
 <a href="https://www.rust-lang.org/"><img src="assets/rust.svg" alt="Rust"></a>
-<a href="Cargo.toml"><img src="assets/deps.svg" alt="No runtime crate dependencies"></a>
+<a href="Cargo.toml"><img src="assets/deps.svg" alt="Zero Dependencies"></a>
 <a href="LICENSE"><img src="assets/license.svg" alt="AGPL-3.0 License"></a>
 <a href="https://lichess.org/@/ircaemnsu"><img src="assets/lichess.svg" alt="Lichess Bot"></a>
 </p>
 
-## Getting started
+## Overview
 
-ircaemnsu is a UCI chess engine written in Rust. You can [play the bot on Lichess](https://lichess.org/@/ircaemnsu) or install the engine in a UCI chess GUI.
+`ircaemnsu` is an open-source UCI chess engine written completely from scratch in Rust. Every component — bitboard representation, move generation, multi-threaded PVS search, UCI protocol handling, and SIMD NNUE inference — is implemented directly on top of the Rust standard library with an empty `[dependencies]` table in `Cargo.toml`.
 
-Download a Windows executable from the [v0.11.1 pre-release](https://github.com/GeOfRi0/ircaemnsu/releases/tag/v0.11.1) and select it in your GUI. The executable includes the NNUE weights.
+The quantized NNUE weights (`~15.76 MB`) are compiled directly into the executable via `include_bytes!`. Download a single binary, point your GUI or tournament manager at it, and play — no extra weight files or runtime setup required.
 
-| Windows x64 build | CPU target |
-| --- | --- |
-| Modern | x86-64-v2 |
-| AVX2 | x86-64-v3 |
-
-For development builds, open [Windows builds](https://github.com/GeOfRi0/ircaemnsu/actions/workflows/release.yml), select a successful run, and download its artifact. Each push builds both executables and a SHA-256 checksum file.
+- **Estimated strength:** ~3550 CCRL Blitz Elo in local testing
+- **Play online:** Challenge the bot on Lichess at [@ircaemnsu](https://lichess.org/@/ircaemnsu)
+- **Downloads:** Pre-built Windows x64 binaries (`AVX2` and `Modern / x86-64-v2`) are available under [Releases](https://github.com/GeOfRi0/ircaemnsu/releases/latest)
 
 ## Architecture
 
 ### Evaluation (NNUE)
 - **Topology:** `(768x10 -> 1024)x2 -> 1x8` SCReLU perspective network with 10 mirrored king buckets (`ChessBucketsMirrored`) and 8 material-count output buckets
-- **Inference:** Finny tables for king-bucket refreshes, AVX2 accumulator updates on supported builds, and an SSE2 output path on x86-64 without AVX2
+- **Inference:** AVX2 SIMD accumulator updates paired with Finny tables for fast king-bucket refreshes
 - **Caching:** Raw static evaluation stored in the transposition table to skip redundant forward passes on TT hits
 - **Training:** Trained from scratch with [Bullet](https://github.com/jw1912/bullet) on public open-source data
 
@@ -42,21 +39,21 @@ For development builds, open [Windows builds](https://github.com/GeOfRi0/ircaemn
 
 ## Testing & Verification
 
-Run `cargo test --release --locked` for unit tests and `ircaemnsu bench` for the 18-position benchmark. The expected node count for v0.11.1 is `626050`. The Windows workflow compares moves, scores and node counts across both builds and checks each executable for the exact bytes of the network.
+Every search and evaluation change is tested against the previous baseline using `fastchess` with SPRT on balanced opening suites, alongside deterministic `bench` node-count checks (`575937` nodes for `v0.11.0`) and the unit test suite (`cargo test`).
 
 ## Building from Source
 
-Use stable Rust. Keep `ircaemnsu_v010_1024_kb10_b8.bin` at the repository root during compilation. Windows builds use `winresource` for the icon. The commands below target the local CPU.
+Requires the Rust toolchain (`rustc` / `cargo`, edition 2021+). `ircaemnsu` has zero runtime dependencies and builds completely offline on Linux/macOS (Windows builds only use `winresource` for embedding the executable icon).
 
 **Linux / macOS:**
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
 **Windows (PowerShell):**
 ```powershell
 $env:RUSTFLAGS = "-C target-cpu=native"
-cargo build --release --locked
+cargo build --release
 ```
 
 The resulting standalone binary is written to `target/release/ircaemnsu` (`ircaemnsu.exe` on Windows).
@@ -70,6 +67,11 @@ The resulting standalone binary is written to `target/release/ircaemnsu` (`ircae
 | `Hash` | Spin | Transposition table size in MB |
 | `Threads` | Spin | Number of Lazy SMP search threads |
 | `Move Overhead` | Spin | Safety margin in ms to avoid time forfeits |
+
+Run the built-in deterministic benchmark to verify a build and check speed (NPS):
+```bash
+./ircaemnsu bench
+```
 
 ## License
 

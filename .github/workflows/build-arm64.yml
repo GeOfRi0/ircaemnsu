@@ -1,31 +1,60 @@
-name: Build Linux ARM64 (musl)
+name: Linux ARM64 (musl)
 
 on:
+  push:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-linux-aarch64-musl:
-    runs-on: ubuntu-latest
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      TARGET: aarch64-unknown-linux-musl
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C linker=rust-lld -C target-feature=+crt-static"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust & cross-toolchain
-        uses: taiki-e/setup-cross-toolchain-action@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          target: aarch64-unknown-linux-musl
+          persist-credentials: false
 
-      - name: Build static binary
-        run: cargo build --release --target aarch64-unknown-linux-musl
-
-      - name: Rename binary
+      - name: Build and test on ARM64
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          rustup target add "$TARGET"
+          cargo test --release --locked --target "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          cp target/aarch64-unknown-linux-musl/release/ircaemnsu "ircaemnsu-v$version-linux-aarch64-musl"
+          mkdir dist
+          cp "target/$TARGET/release/ircaemnsu" "dist/ircaemnsu-v$version-linux-aarch64-musl"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Check static linking, NNUE and UCI
+        run: |
+          exe="dist/ircaemnsu-v$VERSION-linux-aarch64-musl"
+          readelf -h "$exe" | grep 'Machine:.*AArch64'
+          if readelf -l "$exe" | grep INTERP || readelf -d "$exe" | grep NEEDED; then
+            echo "Unexpected dynamic dependency"
+            exit 1
+          fi
+          python3 - "$exe" <<'PY'
+          import os, pathlib, subprocess, sys
+          exe = pathlib.Path(sys.argv[1]).resolve()
+          net = pathlib.Path("ircaemnsu_v010_1024_kb10_b8.bin").read_bytes()
+          if len(net) != 15763520 or net not in exe.read_bytes():
+              raise RuntimeError("Missing or invalid embedded NNUE")
+          os.environ.pop("IRCAEMNSU_NNUE_PATH", None)
+          output = subprocess.check_output([exe], cwd=exe.parent, input="uci\nisready\nquit\n",
+                                           text=True, timeout=30).splitlines()
+          if not {"id name ircaemnsu " + os.environ["VERSION"], "uciok", "readyok"}.issubset(output):
+              raise RuntimeError(output)
+          subprocess.run([exe, "bench"], cwd=exe.parent, check=True, timeout=180)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ircaemnsu-v${{ env.VERSION }}-linux-aarch64-musl
-          path: ircaemnsu-v${{ env.VERSION }}-linux-aarch64-musl
+          path: dist/ircaemnsu-v${{ env.VERSION }}-linux-aarch64-musl
+          if-no-files-found: error
