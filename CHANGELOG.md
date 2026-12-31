@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.11.3] - Pre-release
+
+- Combine AVX2 accumulator updates and SCReLU evaluation for single-piece moves and captures when both parent perspectives are available and the king buckets and mirrors stay unchanged.
+- Check the fused calculation against a full accumulator refresh and a scalar output calculation across all eight output buckets.
+
 ## [0.11.2] - Pre-release
 
 - Prefetch transposition table buckets on x86-64 while checking for terminal positions. The search still probes the table at the effective depth after check extensions.

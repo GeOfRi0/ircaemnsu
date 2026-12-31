@@ -1,3 +1,6 @@
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod fused;
+
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -1036,17 +1039,26 @@ pub fn evaluate_accumulator(acc: &Accumulator, side_to_move: Color, bucket: usiz
     } else {
         screlu_dot(stm, ws) + screlu_dot(nstm, wn)
     };
-    let cp = ((sum / QA as i64 + net.out_biases[bucket] as i64) * SCALE as i64)
+    scale_output(sum, net.out_biases[bucket])
+}
+
+#[inline(always)]
+fn scale_output(sum: i64, bias: i16) -> i32 {
+    let cp = ((sum / QA as i64 + bias as i64) * SCALE as i64)
         / (QA as i64 * QB as i64);
     (cp as i32).clamp(-MAX_NNUE_EVAL, MAX_NNUE_EVAL)
 }
 
 #[inline(always)]
 pub fn evaluate_board(board: &mut Board) -> i32 {
+    let bucket = output_bucket(board.all_occupied);
     if board.acc_meta[board.acc_ply].computed != [true, true] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(score) = fused::evaluate(board, bucket) {
+            return score;
+        }
         materialize_accumulator(board);
     }
-    let bucket = output_bucket(board.all_occupied);
     evaluate_accumulator(&board.acc_stack[board.acc_ply], board.side_to_move, bucket)
 }
 
@@ -1071,6 +1083,58 @@ mod tests {
         let offset = (NUM_FEATURES + 1) * HIDDEN_SIZE * 2;
         bytes[offset..offset + 2].copy_from_slice(&i16::MIN.to_le_bytes());
         assert!(!Network::parse(&bytes).unwrap().packed_output);
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    fn fused_updates_match_refresh_and_scalar() {
+        bitboard::init();
+        init();
+        if !network().packed_output {
+            return;
+        }
+        let mut seen = [false; NUM_OUTPUT_BUCKETS];
+        let mut counts = [0; 2];
+        for fen in crate::bench::BENCH_FENS.into_iter().chain([
+            "7k/8/8/8/8/8/1P6/K7 w - - 0 1",
+            "4k3/pp6/8/8/8/8/PP6/4K3 b - - 0 1",
+            "4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1",
+            "4k3/pppppp2/8/8/8/8/PPPPPP2/4K3 b - - 0 1",
+            "4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1",
+            "1n2k1n1/pppppppp/8/8/8/8/PPPPPPPP/1N2K1N1 b - - 0 1",
+            "rn2k1nr/pppppppp/8/8/8/8/PPPPPPPP/RN2K1NR w - - 0 1",
+            "7k/8/8/3pP3/8/8/8/K7 w - d6 0 2",
+            "1r5k/P7/8/8/8/8/8/4K3 w - - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+        ]) {
+            let mut board = Board::from_fen(fen).unwrap();
+            board.reserve_nnue_capacity(4);
+            let mut moves = MoveList::new();
+            generate_moves(&board, &mut moves);
+            for &mv in moves.as_slice() {
+                board.make_move(mv);
+                let p = board.acc_ply;
+                let meta = board.acc_meta[p];
+                let bucket = output_bucket(board.all_occupied);
+                let direct = fused::evaluate(&mut board, bucket);
+                if let Some(score) = direct {
+                    let fresh = Accumulator::from_pieces(&board.pieces);
+                    let expected = evaluate_accumulator_ref_i64(&fresh, board.side_to_move, bucket);
+                    assert_eq!(score, expected, "{fen} {mv:?}");
+                    assert_eq!(board.acc_stack[p], fresh);
+                    assert_eq!(board.acc_meta[p].computed, [true, true]);
+                    counts[usize::from(mv.is_capture())] += 1;
+                    seen[bucket] = true;
+                } else {
+                    assert!(meta.keys != board.acc_meta[p - 1].keys
+                        || matches!(meta.dirty, DirtyPiece::Add2Sub2 { .. } | DirtyPiece::None));
+                }
+                assert_matches_refresh(&mut board);
+                board.unmake_move(mv);
+            }
+        }
+        assert!(counts.iter().all(|&n| n > 0));
+        assert!(seen.into_iter().all(|covered| covered));
     }
 
     fn trained() -> bool {
