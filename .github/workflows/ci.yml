@@ -2,7 +2,6 @@ name: Linux CI
 
 on:
   push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
 
@@ -18,3 +17,4 @@ jobs:
           persist-credentials: false
       - run: cargo build --release --locked
       - run: cargo test --release --locked
+      - run: python3 .github/verify_nnue.py target/release/ircaemnsu

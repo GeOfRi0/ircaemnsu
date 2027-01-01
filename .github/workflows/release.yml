@@ -37,35 +37,17 @@ jobs:
             Copy-Item target/release/ircaemnsu.exe "dist/ircaemnsu-$version-x86-64-$variant.exe"
           }
 
-      - name: Verify embedded NNUE, UCI and bench
-        shell: python
+      - name: Verify NNUE and compare Modern and AVX2
+        shell: pwsh
         run: |
-          import hashlib, os, pathlib, re, subprocess
-          net = pathlib.Path("ircaemnsu_v010_1024_kb10_b8.bin").read_bytes()
-          if len(net) != 15763520:
-              raise ValueError("Unexpected NNUE size")
-          os.environ.pop("IRCAEMNSU_NNUE_PATH", None)
-          dist = pathlib.Path("dist").resolve()
-          checksums = []
-          reference = None
-          for variant in ("modern", "avx2"):
-              version = os.environ["VERSION"]
-              exe = dist / f"ircaemnsu-{version}-x86-64-{variant}.exe"
-              data = exe.read_bytes()
-              if net not in data:
-                  raise ValueError(f"Missing embedded NNUE in {exe.name}")
-              output = subprocess.check_output([exe], cwd=dist, input="uci\nisready\nquit\n",
-                                               text=True, timeout=30).splitlines()
-              if not {f"id name ircaemnsu {version}", "uciok", "readyok"}.issubset(output):
-                  raise RuntimeError(output)
-              bench = subprocess.check_output([exe, "bench"], cwd=dist, text=True, timeout=180)
-              rows = re.findall(r"bestmove (\w+) score\s+(-?\d+) nodes\s+(\d+)", bench)
-              if not rows or (reference is not None and rows != reference):
-                  raise RuntimeError(f"Benchmark mismatch for {variant}")
-              reference = rows
-              print(exe.name, bench)
-              checksums.append(f"{hashlib.sha256(data).hexdigest()}  {exe.name}")
-          (dist / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="ascii")
+          $files = foreach ($variant in 'modern', 'avx2') {
+            "dist/ircaemnsu-$env:VERSION-x86-64-$variant.exe"
+          }
+          python .github/verify_nnue.py @files
+          if ($LASTEXITCODE -ne 0) { throw 'NNUE checks failed' }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $files | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

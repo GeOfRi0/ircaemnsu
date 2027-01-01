@@ -181,29 +181,34 @@ pub struct Network {
     pub out_weights_stm: [AccVec; NUM_OUTPUT_BUCKETS],
     pub out_weights_nstm: [AccVec; NUM_OUTPUT_BUCKETS],
     pub out_biases: [i16; NUM_OUTPUT_BUCKETS],
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub trained: bool,
+    pub source: &'static str,
     // Multiplying a clamped activation by a weight must fit in signed i16.
     packed_output: bool,
 }
 
 impl Network {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < WEIGHT_BYTES {
-            return None;
+    fn parse(bytes: &[u8], source: &'static str) -> Result<Self, &'static str> {
+        // Bullet pads its export to a 64-byte boundary. Raw weights have no trailer.
+        if bytes.len() != WEIGHT_BYTES && bytes.len() != WEIGHT_BYTES.next_multiple_of(64) {
+            return Err("unexpected weight file size");
         }
         let mut vals = bytes[..WEIGHT_BYTES]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| i16::from_le_bytes(*c));
-        let mut next = || vals.next().unwrap_or(0);
+        let mut next = || vals.next().expect("validated NNUE layout");
 
         let mut ft_vec = vec![AccVec::zeroed(); NUM_FEATURES];
         for row in ft_vec.iter_mut() {
             for v in row.0.iter_mut() {
                 *v = next();
             }
+        }
+        if ft_vec.chunks_exact(FEATURES_PER_BUCKET).any(|bucket| {
+            bucket.iter().all(|row| row.0.iter().all(|&w| w == 0))
+        }) {
+            return Err("zero weights in an NNUE input bucket");
         }
         let ft_weights: Box<[AccVec; NUM_FEATURES]> = ft_vec
             .into_boxed_slice()
@@ -224,6 +229,9 @@ impl Network {
             for v in wn.0.iter_mut() {
                 *v = next();
             }
+            if ws.0.iter().chain(&wn.0).all(|&w| w == 0) {
+                return Err("zero weights in an NNUE output bucket");
+            }
         }
 
         let mut out_biases = [0i16; NUM_OUTPUT_BUCKETS];
@@ -231,120 +239,28 @@ impl Network {
             *slot = next();
         }
 
-        Some(Self {
+        Ok(Self {
             ft_weights,
             ft_biases,
             out_weights_stm,
             out_weights_nstm,
             out_biases,
-            trained: true,
+            source,
             packed_output: out_weights_stm.iter().chain(&out_weights_nstm)
                 .all(|row| row.0.iter().all(|&w| w.unsigned_abs() <= 128)),
         })
     }
 
-    #[cfg(not(test))]
-    fn fallback() -> Self {
-        let ft_weights: Box<[AccVec; NUM_FEATURES]> = vec![AccVec::zeroed(); NUM_FEATURES]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!());
-        Self {
-            ft_weights,
-            ft_biases: AccVec::zeroed(),
-            out_weights_stm: [AccVec::zeroed(); NUM_OUTPUT_BUCKETS],
-            out_weights_nstm: [AccVec::zeroed(); NUM_OUTPUT_BUCKETS],
-            out_biases: [0; NUM_OUTPUT_BUCKETS],
-            trained: false,
-            packed_output: false,
-        }
-    }
-
-    #[cfg(test)]
-    fn fallback() -> Self {
-        let mut seed: u64 = 0xA076_1D64_78BD_642F;
-        let mut rnd = |range: i64| -> i16 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            ((seed % (2 * range as u64 + 1)) as i64 - range) as i16
-        };
-        const MAT: [i16; 6] = [4, 12, 13, 20, 36, 0];
-        let mut ft_vec = vec![AccVec::zeroed(); NUM_FEATURES];
-        for (feat_idx, row) in ft_vec.iter_mut().enumerate() {
-            for v in row.0.iter_mut() {
-                *v = rnd(16);
-            }
-            let in_bucket = feat_idx % FEATURES_PER_BUCKET;
-            row.0[0] = if in_bucket < 384 {
-                MAT[in_bucket / 64]
-            } else {
-                0
-            };
-        }
-        let ft_weights: Box<[AccVec; NUM_FEATURES]> = ft_vec
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!());
-        let mut ft_biases = AccVec::zeroed();
-        for v in ft_biases.0.iter_mut() {
-            *v = rnd(8);
-        }
-        ft_biases.0[0] = 0;
-        let mut out_weights_stm = [AccVec::zeroed(); NUM_OUTPUT_BUCKETS];
-        let mut out_weights_nstm = [AccVec::zeroed(); NUM_OUTPUT_BUCKETS];
-        for (ws, wn) in out_weights_stm.iter_mut().zip(out_weights_nstm.iter_mut()) {
-            for v in ws.0.iter_mut() {
-                *v = rnd(1);
-            }
-            for v in wn.0.iter_mut() {
-                *v = rnd(1);
-            }
-            ws.0[0] = 120;
-            wn.0[0] = -120;
-        }
-        let mut out_biases = [0i16; NUM_OUTPUT_BUCKETS];
-        for slot in out_biases.iter_mut() {
-            *slot = rnd(5);
-        }
-        Self {
-            ft_weights,
-            ft_biases,
-            out_weights_stm,
-            out_weights_nstm,
-            out_biases,
-            trained: false,
-            packed_output: false,
-        }
-    }
-
-    fn load() -> Self {
+    fn load() -> Result<Self, String> {
         if let Some(p) = std::env::var_os("IRCAEMNSU_NNUE_PATH") {
             let path = Path::new(&p);
-            match std::fs::read(path) {
-                Ok(bytes) => match Self::parse(&bytes) {
-                    Some(net) => return net,
-                    None => eprintln!(
-                        "warning: NNUE file {} is too small ({} < {} bytes), falling back to embedded weights",
-                        path.display(),
-                        bytes.len(),
-                        WEIGHT_BYTES
-                    ),
-                },
-                Err(e) => eprintln!(
-                    "warning: failed to read NNUE file {} ({}), falling back to embedded weights",
-                    path.display(),
-                    e
-                ),
-            }
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("cannot read {} ({e})", path.display()))?;
+            return Self::parse(&bytes, "external")
+                .map_err(|e| format!("{}: {e} ({} bytes)", path.display(), bytes.len()));
         }
-        Self::parse(EMBEDDED_WEIGHTS).unwrap_or_else(|| {
-            eprintln!(
-                "warning: embedded {} is invalid; falling back to a zero-weight NNUE",
-                NET_FILE_NAME
-            );
-            Self::fallback()
-        })
+        Self::parse(EMBEDDED_WEIGHTS, "embedded")
+            .map_err(|e| format!("embedded {NET_FILE_NAME}: {e}"))
     }
 }
 
@@ -356,7 +272,12 @@ pub fn init() {
 
 #[inline(always)]
 pub fn network() -> &'static Network {
-    NETWORK.get_or_init(Network::load)
+    NETWORK.get_or_init(|| {
+        Network::load().unwrap_or_else(|error| {
+            eprintln!("fatal: NNUE initialization failed: {error}");
+            std::process::exit(1);
+        })
+    })
 }
 
 #[inline(always)]
@@ -1082,7 +1003,7 @@ mod tests {
         let mut bytes = EMBEDDED_WEIGHTS.to_vec();
         let offset = (NUM_FEATURES + 1) * HIDDEN_SIZE * 2;
         bytes[offset..offset + 2].copy_from_slice(&i16::MIN.to_le_bytes());
-        assert!(!Network::parse(&bytes).unwrap().packed_output);
+        assert!(!Network::parse(&bytes, "test").unwrap().packed_output);
     }
 
     #[test]
@@ -1137,8 +1058,21 @@ mod tests {
         assert!(seen.into_iter().all(|covered| covered));
     }
 
-    fn trained() -> bool {
-        network().trained
+    #[test]
+    fn validate_nnue_layout_and_weights() {
+        let parse = |bytes: &[u8]| Network::parse(bytes, "test");
+        assert!(parse(EMBEDDED_WEIGHTS).is_ok());
+        assert!(parse(&EMBEDDED_WEIGHTS[..WEIGHT_BYTES]).is_ok());
+        assert!(parse(&EMBEDDED_WEIGHTS[..WEIGHT_BYTES - 1]).is_err());
+        assert!(parse(&vec![0; EMBEDDED_WEIGHTS.len()]).is_err());
+
+        let mut bytes = EMBEDDED_WEIGHTS.to_vec();
+        let output = (NUM_FEATURES + 1) * HIDDEN_SIZE * 2;
+        bytes[output..output + 4 * HIDDEN_SIZE].fill(0);
+        assert!(parse(&bytes).is_err());
+        bytes.copy_from_slice(EMBEDDED_WEIGHTS);
+        bytes[..FEATURES_PER_BUCKET * HIDDEN_SIZE * 2].fill(0);
+        assert!(parse(&bytes).is_err());
     }
 
     fn dot_ref_i64(acc: &AccVec, weights: &AccVec) -> i64 {
@@ -1228,11 +1162,6 @@ mod tests {
 
         let mut start = Board::startpos();
         assert_matches_refresh(&mut start);
-
-        if !trained() {
-            eprintln!("skipping trained-network strength assertions (no v010 weights found)");
-            return;
-        }
 
         let start_eval = evaluate_board(&mut start);
         assert!(
@@ -1441,27 +1370,25 @@ mod tests {
         assert_eq!(A8, 56);
         assert_eq!(H8, 63);
 
-        if trained() {
-            let mut asym_w = Board::from_fen(
-                "2krr3/p1p1bpp1/b1n1pn1p/7P/2pP3R/P1N1PN2/3BBPP1/2R1K3 w - - 6 17",
-            )
-            .expect("valid fen");
-            let mut asym_b = Board::from_fen(
-                "2r1k3/3bbpp1/p1n1pn2/2Pp3r/7p/B1N1PN1P/P1P1BPP1/2KRR3 b - - 6 17",
-            )
-            .expect("valid fen");
-            assert_eq!(evaluate_board(&mut asym_w), evaluate_board(&mut asym_b));
+        let mut asym_w = Board::from_fen(
+            "2krr3/p1p1bpp1/b1n1pn1p/7P/2pP3R/P1N1PN2/3BBPP1/2R1K3 w - - 6 17",
+        )
+        .expect("valid fen");
+        let mut asym_b = Board::from_fen(
+            "2r1k3/3bbpp1/p1n1pn2/2Pp3r/7p/B1N1PN1P/P1P1BPP1/2KRR3 b - - 6 17",
+        )
+        .expect("valid fen");
+        assert_eq!(evaluate_board(&mut asym_w), evaluate_board(&mut asym_b));
 
-            let mut black_up_queen =
-                Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR b KQkq - 0 1")
-                    .expect("valid fen");
-            let buq_eval = evaluate_board(&mut black_up_queen);
-            assert!(
-                buq_eval > 600,
-                "expected >600 cp when Black is up a queen and to move, got {}",
-                buq_eval
-            );
-        }
+        let mut black_up_queen =
+            Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR b KQkq - 0 1")
+                .expect("valid fen");
+        let buq_eval = evaluate_board(&mut black_up_queen);
+        assert!(
+            buq_eval > 600,
+            "expected >600 cp when Black is up a queen and to move, got {}",
+            buq_eval
+        );
 
         let mut oo_board =
             Board::from_fen("r3k2r/8/8/5p2/8/8/8/R3K2R w KQkq - 0 1").expect("valid fen");
@@ -1547,11 +1474,6 @@ mod tests {
         assert_eq!(output_bucket(pawn_eg.all_occupied), 1);
         play(&mut pawn_eg, "e7e8q");
         assert_matches_refresh(&mut pawn_eg);
-
-        if !trained() {
-            eprintln!("skipping trained-network endgame assertions (no v010 weights found)");
-            return;
-        }
 
         let mut kqk_b = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 b - - 0 1").expect("valid fen");
         let mut krk_b = Board::from_fen("4k3/8/8/8/8/8/8/3RK3 b - - 0 1").expect("valid fen");

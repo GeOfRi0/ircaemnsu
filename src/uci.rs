@@ -265,6 +265,7 @@ pub fn uci_loop() {
                     "option name Move Overhead type spin default {} min 0 max {}",
                     DEFAULT_MOVE_OVERHEAD_MS, MAX_MOVE_OVERHEAD_MS
                 );
+                println!("info string NNUE loaded: {}", crate::nnue::network().source);
                 println!("uciok");
                 let _ = stdout.flush();
             }

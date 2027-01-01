@@ -39,19 +39,7 @@ jobs:
             echo "Unexpected dynamic dependency"
             exit 1
           fi
-          python3 - "$exe" <<'PY'
-          import os, pathlib, subprocess, sys
-          exe = pathlib.Path(sys.argv[1]).resolve()
-          net = pathlib.Path("ircaemnsu_v010_1024_kb10_b8.bin").read_bytes()
-          if len(net) != 15763520 or net not in exe.read_bytes():
-              raise RuntimeError("Missing or invalid embedded NNUE")
-          os.environ.pop("IRCAEMNSU_NNUE_PATH", None)
-          output = subprocess.check_output([exe], cwd=exe.parent, input="uci\nisready\nquit\n",
-                                           text=True, timeout=30).splitlines()
-          if not {"id name ircaemnsu " + os.environ["VERSION"], "uciok", "readyok"}.issubset(output):
-              raise RuntimeError(output)
-          subprocess.run([exe, "bench"], cwd=exe.parent, check=True, timeout=180)
-          PY
+          python3 .github/verify_nnue.py "$exe"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
